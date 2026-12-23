@@ -5,11 +5,12 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
+    permissions:
+      contents: write
     if: ${{ !github.event.deleted }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -61,7 +62,7 @@ jobs:
           echo "ZIP_PATH=dist/dynamic-qr-codes-$version.zip" >> "$GITHUB_ENV"
 
       - name: Set up PHP and WP-CLI
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@5f1304b0609e3fa262f44beac993bd4bafd5ce26 # v2
         with:
           php-version: '8.3'
           extensions: mysqli

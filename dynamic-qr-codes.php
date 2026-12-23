@@ -355,7 +355,7 @@ final class Dynamic_QR_Codes {
         }
         if (!in_array($row['style'], ['square','rounded','dots'], true)) { return self::fail('Invalid QR style.'); }
         $logo = filter_var($row['logo_id'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
-        if ($logo === false || ($logo && !self::logo_path($logo))) { return self::fail('Choose a local PNG, JPEG or WebP image from the Media Library (maximum 5 MB).'); }
+        if ($logo === false || ($logo && !self::logo_data($logo))) { return self::fail('Choose a local PNG, JPEG or WebP image from the Media Library (maximum 5 MB).'); }
         $layout = [];
         foreach (['logo_size'=>[8,22], 'logo_x'=>[-25,25], 'logo_y'=>[-25,25]] as $field=>$limits) {
             $value = $row[$field];
@@ -520,7 +520,7 @@ final class Dynamic_QR_Codes {
         if (!self::remove(self::post_id())) { wp_die('Could not delete the link.', 'Delete failed', ['response' => 400]); }
         wp_safe_redirect(self::admin_url(['deleted' => 1])); exit;
     }
-    private static function logo_path($id) {
+    private static function logo_data($id) {
         if (get_post_type($id) !== 'attachment' || !in_array(get_post_mime_type($id), ['image/png','image/jpeg','image/webp'], true)) { return false; }
         $file = get_attached_file($id);
         if (!$file || !is_string($file)) { return false; }
@@ -531,14 +531,43 @@ final class Dynamic_QR_Codes {
         }
         $options[] = $file;
         $uploads = wp_get_upload_dir();
+        if (empty($uploads['basedir']) || !empty($uploads['error'])) { return false; }
         $root = realpath($uploads['basedir']);
         if (!$root) { return false; }
+        $limit = 5 * 1024 * 1024;
         foreach ($options as $p) {
-            $path = realpath($p);
-            if ($path && strpos($path, $root . DIRECTORY_SEPARATOR) === 0 && is_file($path) &&
-                is_readable($path) && filesize($path) <= 5 * 1024 * 1024 &&
-                in_array(wp_get_image_mime($path), ['image/png','image/jpeg','image/webp'], true)) {
-                return $path;
+            $resolved = realpath($p);
+            $prefix = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+            if (!$resolved || strpos($resolved, $prefix) !== 0) { continue; }
+            $relative = substr($resolved, strlen($prefix));
+            if (validate_file($relative) !== 0) { continue; }
+            $path = $root;
+            foreach (explode(DIRECTORY_SEPARATOR, $relative) as $segment) {
+                if ($segment === '' || $segment === '.' || $segment === '..' ||
+                    strpbrk($segment, '/\\:') !== false) { continue 2; }
+                $path .= DIRECTORY_SEPARATOR . basename($segment);
+            }
+            if ($path !== $resolved || !is_file($path) || !is_readable($path)) { continue; }
+
+            // Check the opened file against the uploads tree before reading any bytes.
+            $stream = fopen($path, 'rb');
+            if (!$stream) { continue; }
+            try {
+                clearstatcache(true);
+                if (realpath($path) !== $path) { continue; }
+                $opened = fstat($stream);
+                $current = stat($path);
+                if (!$opened || !$current || $opened['dev'] !== $current['dev'] ||
+                    $opened['ino'] !== $current['ino'] || $opened['size'] > $limit) { continue; }
+                $bytes = stream_get_contents($stream, $limit + 1);
+            } finally {
+                fclose($stream);
+            }
+            if (!$bytes || strlen($bytes) > $limit) { continue; }
+            // Validate the exact bytes sent to the browser, without reopening the path.
+            $image = @getimagesizefromstring($bytes);
+            if (in_array($image['mime'] ?? '', ['image/png','image/jpeg','image/webp'], true)) {
+                return ['mime' => $image['mime'], 'bytes' => $bytes];
             }
         }
         return false;
@@ -547,13 +576,13 @@ final class Dynamic_QR_Codes {
         if (!current_user_can(self::CAP)) { wp_die('Forbidden.', '', ['response' => 403]); }
         check_ajax_referer('kqr_logo');
         $id = isset($_GET['id']) && is_scalar($_GET['id']) ? absint($_GET['id']) : 0;
-        $path = self::logo_path($id);
-        if (!$path) { wp_die('Logo unavailable.', '', ['response' => 404]); }
+        $logo = self::logo_data($id);
+        if (!$logo) { wp_die('Logo unavailable.', '', ['response' => 404]); }
         nocache_headers();
-        header('Content-Type: ' . wp_get_image_mime($path));
+        header('Content-Type: ' . $logo['mime']);
         header('X-Content-Type-Options: nosniff');
-        header('Content-Length: ' . filesize($path));
-        readfile($path); exit;
+        header('Content-Length: ' . strlen($logo['bytes']));
+        echo $logo['bytes']; exit;
     }
     private static function list_rows($limit, $offset, $search = '') {
         global $wpdb;
