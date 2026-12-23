@@ -1,0 +1,96 @@
+name: Build and release WordPress plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate plugin version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a release tag such as v1.2.0, got $tag"
+            exit 1
+          fi
+          version="${tag#v}"
+
+          # Support either the plugin at the repository root or a nested directory.
+          if [[ -f dynamic-qr-codes.php ]]; then
+            plugin_dir=.
+          elif [[ -f dynamic-qr-codes/dynamic-qr-codes.php ]]; then
+            plugin_dir=dynamic-qr-codes
+          else
+            echo "::error::Could not locate dynamic-qr-codes.php"
+            exit 1
+          fi
+
+          plugin_file="$plugin_dir/dynamic-qr-codes.php"
+          header_version="$(sed -nE 's/^[[:space:]]*\*[[:space:]]*Version:[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' "$plugin_file")"
+          code_version="$(sed -nE "s/^[[:space:]]*const VERSION = '([^']+)';[[:space:]]*$/\1/p" "$plugin_file")"
+          stable_tag="$(sed -nE 's/^Stable tag:[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' "$plugin_dir/readme.txt")"
+
+          if [[ "$header_version" != "$version" || "$code_version" != "$version" || "$stable_tag" != "$version" ]]; then
+            echo "::error::Tag $tag must match plugin header ($header_version), VERSION constant ($code_version), and readme.txt Stable tag ($stable_tag)."
+            exit 1
+          fi
+
+          echo "PLUGIN_DIR=$plugin_dir" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ZIP_PATH=dist/dynamic-qr-codes-$version.zip" >> "$GITHUB_ENV"
+
+      - name: Run validation tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          php -l "$PLUGIN_DIR/dynamic-qr-codes.php"
+          php -l "$PLUGIN_DIR/tests/wp-smoke.php"
+          node --test "$PLUGIN_DIR/tests/designer.test.cjs"
+
+      - name: Package installable WordPress ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          mkdir -p "$staging/dynamic-qr-codes" dist
+          package="$staging/dynamic-qr-codes"
+
+          # Include production files only (no .git, workflows, or tests).
+          cp "$PLUGIN_DIR"/{dynamic-qr-codes.php,readme.txt,README.md,LICENSE,THIRD-PARTY-NOTICES.txt} "$package/"
+          cp -R "$PLUGIN_DIR/assets" "$package/"
+
+          # Keep a single plugin directory inside the archive.
+          zip_file="$PWD/$ZIP_PATH"
+          rm -f "$zip_file"
+          (cd "$staging" && zip -q -r "$zip_file" dynamic-qr-codes)
+          unzip -tq "$zip_file"
+          unzip -l "$zip_file"
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" "$ZIP_PATH" \
+            --verify-tag \
+            --title "Dynamic QR Codes $GITHUB_REF_NAME" \
+            --generate-notes

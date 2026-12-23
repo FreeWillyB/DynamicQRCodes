@@ -1,0 +1,16 @@
+=== Dynamic QR Codes ===
+Contributors: Will Blanton
+Tags: qr code, dynamic qr, shortlinks, redirects, analytics
+Requires at least: 6.2
+Requires PHP: 7.4
+Stable tag: 1.0.0
+License: GPL-2.0-or-later
+
+Create dynamic QR codes with custom colors, shape styles and your own logos. Redirect destinations are editable and visit analytics are stored as daily totals.
+
+== Installation ==
+Upload the plugin ZIP from Plugins > Add New Plugin > Upload Plugin. Activate, then open Dynamic QR Codes. See README.md for configuration, caching exclusions, API examples, and staging checks.
+
+== Changelog ==
+= 1.0.0 =
+Initial release: redirect manager, local QR designer, logo selector, PNG/SVG download, analytics, CSV export and authenticated REST API.
