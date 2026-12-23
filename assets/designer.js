@@ -13,35 +13,45 @@
     if (!HEX.test(fg) || !HEX.test(bg)) return 0;
     return (luminance(bg) + .05) / (luminance(fg) + .05);
   }
-  // Never cover timing, finder, format or alignment modules. Find the closest
-  // available bounded square to the center; keep the high-ECC data area small.
-  function logoArea(matrix) {
-    const n = matrix.size;
-    const max = Math.max(3, Math.floor(n * .18));
-    const center = (n - 1) / 2;
-    for (let side = max; side >= 3; side--) {
-      let best = null;
-      for (let y = 0; y <= n - side; y++) {
-        for (let x = 0; x <= n - side; x++) {
-          const dx = x + (side - 1) / 2 - center;
-          const dy = y + (side - 1) / 2 - center;
-          const distance = dx * dx + dy * dy;
-          if (distance > Math.pow(n * .19, 2) || (best && distance >= best.distance)) continue;
-          let clear = true;
-          for (let j = y; j < y + side && clear; j++) {
-            for (let i = x; i < x + side; i++) {
-              if (matrix.fixed[j][i]) { clear = false; break; }
-            }
-          }
-          if (clear) best = {x, y, side, distance};
-        }
-      }
-      if (best) return best;
+  // Exact centering on an odd-width matrix, with offsets snapped to whole modules.
+  // Never cover timing, finder, format or alignment modules. Size controls the
+  // bounded square (including padding) as an approximate percent of matrix width.
+  const DEFAULT_LAYOUT = {size: 18, x: 0, y: 0};
+  function validLayout(layout) {
+    return layout && Number.isInteger(layout.size) && layout.size >= 8 && layout.size <= 22 &&
+      Number.isInteger(layout.x) && layout.x >= -25 && layout.x <= 25 &&
+      Number.isInteger(layout.y) && layout.y >= -25 && layout.y <= 25;
+  }
+  function logoArea(matrix, layout = DEFAULT_LAYOUT) {
+    if (!validLayout(layout)) throw new Error("Invalid logo size or position.");
+    const n = matrix.size, center = (n - 1) / 2;
+    // Select the nearest odd module width, so an unshifted logo is exactly centered.
+    const side = Math.max(3, 2 * Math.round((n * layout.size / 100 - 1) / 2) + 1);
+    const x = Math.round(center + n * layout.x / 100) - (side - 1) / 2;
+    const y = Math.round(center + n * layout.y / 100) - (side - 1) / 2;
+    if (x < 0 || y < 0 || x + side > n || y + side > n) return null;
+    for (let j = y; j < y + side; j++) {
+      for (let i = x; i < x + side; i++) if (matrix.fixed[j][i]) return null;
     }
-    return null;
+    return {x, y, side};
+  }
+  function findSafePlacement(matrix, layout = DEFAULT_LAYOUT) {
+    if (!validLayout(layout)) throw new Error("Invalid logo size or position.");
+    if (logoArea(matrix, layout)) return {...layout};
+    let best = null, distance = Infinity;
+    // Search nearest to the requested spot, preserving the requested size.
+    for (let y = -25; y <= 25; y++) {
+      for (let x = -25; x <= 25; x++) {
+        const d = (x - layout.x) ** 2 + (y - layout.y) ** 2;
+        if (d >= distance) continue;
+        const candidate = {size: layout.size, x, y};
+        if (logoArea(matrix, candidate)) { best = candidate; distance = d; }
+      }
+    }
+    return best;
   }
   function renderSvg(matrix, options) {
-    const {fg, bg, style, logo} = options;
+    const {fg, bg, style, logo, layout = DEFAULT_LAYOUT} = options;
     if (contrast(fg, bg) < 4.5) throw new Error("Use a dark foreground and light background with at least 4.5:1 contrast.");
     if (!["square", "rounded", "dots"].includes(style)) throw new Error("Invalid module style.");
     const n = matrix.size, w = n + QUIET * 2;
@@ -49,8 +59,8 @@
     if (logo) {
       if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(logo.data) || !Number.isFinite(logo.width) ||
           !Number.isFinite(logo.height) || logo.width <= 0 || logo.height <= 0) throw new Error("Invalid logo.");
-      area = logoArea(matrix);
-      if (!area) throw new Error("This code does not have a safe location for the logo. Remove the logo or shorten the slug.");
+      area = logoArea(matrix, layout);
+      if (!area) throw new Error("Logo overlaps an essential QR pattern. Move it, reduce its size, or choose Find safe position.");
     }
     let shapes = "", path = "";
     for (let y = 0; y < n; y++) {
@@ -77,7 +87,7 @@
     }
     return {svg: svg + "</svg>", width: w, area};
   }
-  const api = {contrast, logoArea, renderSvg};
+  const api = {contrast, logoArea, findSafePlacement, renderSvg};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.KQRDesigner = api;
   if (typeof document === "undefined") return;
@@ -87,15 +97,45 @@
   if (deleteForm) deleteForm.addEventListener("submit", event => {
     if (!root.confirm("Permanently delete this QR link and its analytics? Previously printed codes will stop working.")) event.preventDefault();
   });
+  const override = $("kqr-global-override"), globalExpired = $("kqr-global-expired");
+  if (override && globalExpired) {
+    const requireGlobal = () => { globalExpired.required = override.checked; };
+    override.addEventListener("change", requireGlobal);
+    requireGlobal();
+  }
   const form = $("kqr-form");
   if (!form) return;
   const preview = $("kqr-preview"), message = $("kqr-message"), png = $("kqr-png"), svgButton = $("kqr-svg");
   const slug = $("kqr-slug"), fg = $("kqr-fg"), bg = $("kqr-bg"), style = $("kqr-style"), logoId = $("kqr-logo");
+  const logoSize = $("kqr-logo-size"), logoX = $("kqr-logo-x"), logoY = $("kqr-logo-y");
+  function logoLayout() {
+    return {size: Number(logoSize.value), x: Number(logoX.value), y: Number(logoY.value)};
+  }
   const saved = Number($("kqr-saved-id").value) > 0;
   const cfg = root.KQR_CONFIG;
   let logoCache = null, renderVersion = 0, current = null, previewObject = null, updateTimer;
   let matrixCache = null;
   function url() { return cfg.urlTemplate.replace("KQRPLACEHOLDER", slug.value); }
+  function getMatrix() {
+    const value = url();
+    if (!matrixCache || matrixCache.value !== value) matrixCache = {value, matrix: root.KQRMatrix(value)};
+    return matrixCache.matrix;
+  }
+  function formatOffset(value) { return (value > 0 ? "+" : "") + value + "%"; }
+  function updateLogoLabels() {
+    $("kqr-logo-size-value").textContent = logoSize.value + "%";
+    $("kqr-logo-x-value").textContent = formatOffset(Number(logoX.value));
+    $("kqr-logo-y-value").textContent = formatOffset(Number(logoY.value));
+    $("kqr-logo-safe").disabled = !Number(logoId.value) || !SLUG.test(slug.value);
+  }
+  function showPreview(result, value) {
+    if (previewObject) URL.revokeObjectURL(previewObject);
+    previewObject = URL.createObjectURL(new Blob([result.svg], {type: "image/svg+xml"}));
+    const img = document.createElement("img");
+    img.alt = "QR code for " + value;
+    img.src = previewObject;
+    preview.replaceChildren(img);
+  }
   function setMessage(text, error = false) {
     message.textContent = text;
     message.classList.toggle("kqr-error", error);
@@ -147,6 +187,7 @@
     $("kqr-bg-hex").textContent = bg.value.toUpperCase();
     $("kqr-logo-label").textContent = Number(logoId.value) ? "Logo selected" : "No logo";
     $("kqr-remove-logo").disabled = !Number(logoId.value);
+    updateLogoLabels();
     $("kqr-copy").disabled = !SLUG.test(slug.value);
     $("kqr-short-url").textContent = SLUG.test(slug.value) ? url() : "Enter a valid slug";
     if (!SLUG.test(slug.value)) { clearPreview("Enter a valid slug to preview."); setMessage("Use letters, digits and hyphens."); return; }
@@ -154,21 +195,23 @@
     setMessage("Generating preview…");
     try {
       const value = url();
-      if (!matrixCache || matrixCache.value !== value) matrixCache = {value, matrix: root.KQRMatrix(value)};
+      const matrix = getMatrix();
       const logo = await localLogo(logoId.value);
       if (version !== renderVersion) return;
-      const result = renderSvg(matrixCache.matrix, {fg: fg.value, bg: bg.value, style: style.value, logo});
+      const layout = logoLayout();
+      // Show the undecorated code while invalid logo placement is being corrected.
+      if (logo && !logoArea(matrix, layout)) {
+        showPreview(renderSvg(matrix, {fg: fg.value, bg: bg.value, style: style.value}), value);
+        setMessage("Logo overlaps an essential QR pattern. Move it, reduce its size, or choose Find safe position. Downloads are disabled.", true);
+        return;
+      }
+      const result = renderSvg(matrix, {fg: fg.value, bg: bg.value, style: style.value, logo, layout});
       result.slug = slug.value;
       result.bg = bg.value;
       current = result;
-      if (previewObject) URL.revokeObjectURL(previewObject);
-      previewObject = URL.createObjectURL(new Blob([result.svg], {type: "image/svg+xml"}));
-      const img = document.createElement("img");
-      img.alt = "QR code for " + value;
-      img.src = previewObject;
-      preview.replaceChildren(img);
-      setMessage("High error correction · " + matrixCache.matrix.size + " × " + matrixCache.matrix.size + " modules" +
-        (result.area && result.area.distance > 1 ? " · Logo offset to protect alignment patterns" : ""));
+      showPreview(result, value);
+      setMessage("High error correction · " + matrix.size + " × " + matrix.size + " modules" +
+        (result.area ? (layout.x === 0 && layout.y === 0 ? " · Logo centered" : " · Custom logo position") : ""));
       setEnabled(saved);
     } catch (err) {
       if (version !== renderVersion) return;
@@ -178,15 +221,36 @@
   }
   function queue() {
     clearTimeout(updateTimer);
+    updateLogoLabels();
     ++renderVersion;
     current = null;
     setEnabled(false);
     updateTimer = setTimeout(refresh, 120);
   }
-  for (const input of [slug, fg, bg, style, logoId]) {
+  for (const input of [slug, fg, bg, style, logoId, logoSize, logoX, logoY]) {
     input.addEventListener("input", queue);
     input.addEventListener("change", queue);
   }
+  $("kqr-logo-center").addEventListener("click", () => {
+    logoX.value = logoY.value = "0";
+    queue();
+  });
+  $("kqr-logo-reset").addEventListener("click", () => {
+    logoSize.value = "18";
+    logoX.value = logoY.value = "0";
+    queue();
+  });
+  $("kqr-logo-safe").addEventListener("click", () => {
+    if (!SLUG.test(slug.value) || !Number(logoId.value)) return;
+    try {
+      const matrix = getMatrix();
+      const safe = findSafePlacement(matrix, logoLayout());
+      if (!safe) { setMessage("No safe position at this size. Reduce the logo size or shorten the slug.", true); return; }
+      logoX.value = String(safe.x);
+      logoY.value = String(safe.y);
+      queue();
+    } catch (err) { setMessage(err.message || "Unable to find safe placement.", true); }
+  });
   document.querySelectorAll(".kqr-palettes button").forEach(button => button.addEventListener("click", () => {
     fg.value = button.dataset.fg;
     bg.value = button.dataset.bg;
@@ -231,6 +295,8 @@
     if (contrast(fg.value, bg.value) < 4.5) {
       event.preventDefault(); setMessage("Correct the color contrast before saving.", true); fg.focus();
     }
+    // Redirect settings remain independently editable even if a logo needs
+    // repositioning. Unsafe layouts can never be exported from the designer.
   });
   function download(blob, filename) {
     const object = URL.createObjectURL(blob), a = document.createElement("a");

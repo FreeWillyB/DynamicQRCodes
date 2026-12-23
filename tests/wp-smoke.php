@@ -30,19 +30,64 @@ try {
     wp_set_current_user(0);
     $response = kqr_smoke_request('GET', '/links');
     kqr_smoke_assert(in_array($response->get_status(), [401,403], true), 'Unauthenticated listing is rejected');
+    $response = kqr_smoke_request('GET', '/settings/expiration');
+    kqr_smoke_assert(in_array($response->get_status(), [401,403], true), 'Unauthenticated global settings are rejected');
+    $response = kqr_smoke_request('GET', '/settings/prefix');
+    kqr_smoke_assert(in_array($response->get_status(), [401,403], true), 'Unauthenticated prefix settings are rejected');
     wp_set_current_user($admin_id);
+    Dynamic_QR_Codes::upgrade();
+    $response = kqr_smoke_request('GET', '/settings/expiration');
+    kqr_smoke_assert($response->get_status() === 200 && array_key_exists('override', $response->get_data()), 'Read global expiration settings');
+    $response = kqr_smoke_request('GET', '/settings/prefix');
+    kqr_smoke_assert($response->get_status() === 200 && in_array('go', $response->get_data()['aliases'], true), 'Read prefix and legacy aliases');
+    $response = kqr_smoke_request('PATCH', '/settings/prefix', ['prefix'=>'not/a/prefix']);
+    kqr_smoke_assert($response->get_status() === 400, 'Invalid prefix is rejected');
+    $rule = new ReflectionMethod('Dynamic_QR_Codes','rewrite_rule');
+    $rule->setAccessible(true);
+    $pattern = '~' . $rule->invoke(null, ['go','qr','r-links']) . '~D';
+    foreach (['go','qr','r-links'] as $alias) {
+        kqr_smoke_assert(preg_match($pattern, $alias . '/test-campaign/', $matches) === 1 && $matches[1] === 'test-campaign', 'Alias routes preserve the same campaign slug: ' . $alias);
+    }
+    kqr_smoke_assert(preg_match($pattern, 'unregistered/test-campaign/', $matches) === 0, 'Unregistered paths are not matched');
+    // Deliberately invalid settings requests to check validation without changing site settings.
+    $response = kqr_smoke_request('PATCH', '/settings/expiration', ['destination'=>'','override'=>1]);
+    kqr_smoke_assert($response->get_status() === 400, 'Global override requires a valid destination');
+    $response = kqr_smoke_request('PATCH', '/settings/expiration', ['destination'=>'javascript:alert(1)', 'override'=>0]);
+    kqr_smoke_assert($response->get_status() === 400, 'Invalid global destination is rejected');
     $response = kqr_smoke_request('POST', '/links', [
         'slug' => $slug, 'title' => 'Temporary smoke test', 'destination' => 'https://example.com/',
         'foreground' => '#12334b', 'background' => '#ffffff', 'style' => 'rounded', 'logo_id' => 0,
+        'logo_size' => 14, 'logo_x' => -10, 'logo_y' => 6,
+        'expired_destination' => 'https://example.org/expired/',
     ]);
     $created = $response->get_data();
     $id = isset($created['id']) ? (int)$created['id'] : 0;
     kqr_smoke_assert($response->get_status() === 201 && $id > 0, 'Create link via REST');
     $short_url = $created['short_url'];
+    kqr_smoke_assert($created['logo_size'] === 14 && $created['logo_x'] === -10 && $created['logo_y'] === 6, 'Logo layout persists');
+    kqr_smoke_assert($created['expired_destination'] === 'https://example.org/expired/', 'Individual expired landing page persists');
+    $resolve = new ReflectionMethod('Dynamic_QR_Codes', 'expired_target');
+    $resolve->setAccessible(true);
+    $local = ['expired_destination'=>'https://example.org/expired/'];
+    $default = ['destination'=>'https://example.com/global-expired/','override'=>0];
+    kqr_smoke_assert($resolve->invoke(null, $local, $default) === $local['expired_destination'], 'Individual URL takes precedence over global default');
+    kqr_smoke_assert($resolve->invoke(null, ['expired_destination'=>''], $default) === $default['destination'], 'Blank individual URL uses global default');
+    $default['override'] = 1;
+    kqr_smoke_assert($resolve->invoke(null, $local, $default) === $default['destination'], 'Global override takes precedence over individual URL');
+    kqr_smoke_assert($resolve->invoke(null, [], ['destination'=>'','override'=>0]) === false, 'No expired destination falls back to 410');
     $response = kqr_smoke_request('POST', '/links', ['slug'=>$slug,'title'=>'Duplicate','destination'=>'https://example.com/']);
     kqr_smoke_assert($response->get_status() === 409, 'Duplicate slug is rejected');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['destination'=>'https://example.org/test']);
     kqr_smoke_assert($response->get_status() === 200 && $response->get_data()['short_url'] === $short_url, 'Change destination while preserving short URL');
+    kqr_smoke_assert($response->get_data()['logo_size'] === 14 && $response->get_data()['expired_destination'] === $local['expired_destination'], 'Unrelated edits preserve the logo and expired destination');
+    $response = kqr_smoke_request('PATCH', '/links/' . $id, ['logo_size'=>23]);
+    kqr_smoke_assert($response->get_status() === 400, 'Oversized logo is rejected');
+    $response = kqr_smoke_request('PATCH', '/links/' . $id, ['logo_x'=>-26]);
+    kqr_smoke_assert($response->get_status() === 400, 'Out-of-range logo position is rejected');
+    $response = kqr_smoke_request('PATCH', '/links/' . $id, ['expired_destination'=>$short_url]);
+    kqr_smoke_assert($response->get_status() === 400, 'Expired-link redirect loop is rejected');
+    $response = kqr_smoke_request('PATCH', '/links/' . $id, ['expires_on'=>'2000-01-01']);
+    kqr_smoke_assert($response->get_status() === 200 && $response->get_data()['state'] === 'Expired', 'Expired state is recognized');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['slug'=>$slug . '-changed']);
     kqr_smoke_assert($response->get_status() === 400, 'Changing slug is rejected');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['destination'=>'javascript:alert(1)']);
