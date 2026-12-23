@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 require("../assets/qr-encoder.js");
-const {contrast, logoArea, findSafePlacement, renderSvg} = require("../assets/designer.js");
+const {contrast, logoArea, findSafePlacement, selectLogoMatrix, renderSvg} = require("../assets/designer.js");
 const payloads = [
     "https://qr.example.com/go/christmas/",
     "https://qr.example.com/?kqr=christmas",
@@ -40,19 +40,51 @@ test("logo size and offsets are reflected in exact placement", () => {
     assert.ok(shifted.x + shifted.side/2 > m.size/2);
     assert.ok(shifted.y + shifted.side/2 < m.size/2);
 });
-test("alignment conflict blocks center; find safe position is explicit", () => {
+test("adaptive QR keeps the logo exactly centered despite alignment conflicts", () => {
     for (const payload of payloads.slice(2)) {
-        const m=KQRMatrix(payload);
-        const c=(m.size-1)/2;
-        assert.ok(m.fixed[c][c]);
-        assert.equal(logoArea(m,centered),null);
-        assert.throws(()=>renderSvg(m,{fg:"#12334b",bg:"#ffffff",style:"square",logo,layout:centered}),/essential QR pattern/);
-        const safe=findSafePlacement(m,centered);
-        assert.ok(safe && (safe.x!==0 || safe.y!==0));
-        assert.equal(safe.size,18);
-        assertSafe(m,logoArea(m,safe));
-        assert.deepEqual(findSafePlacement(m,safe),safe);
+        const base=KQRMatrix(payload);
+        const c=(base.size-1)/2;
+        assert.ok(base.fixed[c][c]);
+        assert.equal(logoArea(base,centered),null);
+        for (const size of [8,18,22]) {
+            const d=selectLogoMatrix(payload,base,{size,x:0,y:0});
+            assert.ok(d.expanded);
+            assert.equal(d.layout.size,size);
+            assert.equal(d.integrated,false);
+            const r=renderSvg(d.matrix,{fg:"#12334b",bg:"#ffffff",style:"rounded",logo,layout:d.layout});
+            assertSafe(d.matrix,r.area);
+            assert.equal(r.area.x+r.area.side/2,d.matrix.size/2);
+            assert.equal(r.area.y+r.area.side/2,d.matrix.size/2);
+            assert.deepEqual(KQRStructure(d.matrix.version).fixed,d.matrix.fixed);
+        }
     }
+});
+test("compact format integrates both light and dark alignment modules above the centered image", () => {
+    const payload=payloads[2],base=KQRMatrix(payload);
+    const d=selectLogoMatrix(payload,base,{size:22,x:0,y:0},"compact");
+    assert.equal(d.matrix,base); assert.ok(d.integrated);
+    const r=renderSvg(d.matrix,{fg:"#12334b",bg:"#ffffff",style:"dots",logo,layout:d.layout,integrated:true});
+    assert.equal(r.area.x+r.area.side/2,base.size/2);
+    assert.equal(r.area.y+r.area.side/2,base.size/2);
+    const overlay=r.svg.split('</svg>')[0].split('xlink:href=')[1];
+    assert.match(overlay,/<path fill="#ffffff" d="M/);
+    assert.match(overlay,/<path fill="#12334b" d="M/);
+    assert.throws(()=>renderSvg(base,{fg:"#12334b",bg:"#ffffff",style:"square",logo,layout:{size:22,x:5,y:0},integrated:true}));
+});
+test("very dense matrices still keep image centered", () => {
+    const payload="https://example.com/go/"+"a".repeat(1150)+"/";
+    const base=KQRMatrix(payload);
+    const d=selectLogoMatrix(payload,base,centered);
+    const r=renderSvg(d.matrix,{fg:"#000000",bg:"#ffffff",style:"dots",logo,layout:d.layout,integrated:d.integrated});
+    assert.equal(r.area.x+r.area.side/2,d.matrix.size/2);
+    assert.equal(r.area.y+r.area.side/2,d.matrix.size/2);
+});
+test("explicit custom placement still protects essential modules", () => {
+    const payload=payloads[2],base=KQRMatrix(payload);
+    assert.equal(selectLogoMatrix(payload,base,{size:18,x:1,y:1}),null);
+    const safe=findSafePlacement(base,centered);
+    assertSafe(base,logoArea(base,safe));
+    assert.ok(safe.x!==0 || safe.y!==0);
 });
 test("matrix integrity, structural modules and quiet zone across styles and logo sizes", () => {
     for (const payload of payloads) {

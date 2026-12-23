@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Dynamic QR Codes
  * Description: Dynamic branded QR codes, editable short links, and privacy-conscious redirect analytics.
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: Will Blanton
  * License: GPL-2.0-or-later
  * Requires at least: 6.2
@@ -13,7 +13,7 @@
 defined('ABSPATH') || exit;
 
 final class Dynamic_QR_Codes {
-    const VERSION = '1.1.0';
+    const VERSION = '1.2.0';
     const CAP = 'manage_options';
     const PAGE = 'dynamic-qr-codes';
     const RULE = '^go/([a-z0-9][a-z0-9-]{0,79})/?$';
@@ -75,13 +75,14 @@ final class Dynamic_QR_Codes {
             expires_on varchar(10) NOT NULL DEFAULT '',
             expired_destination text NULL,
             forward_utm tinyint(1) unsigned NOT NULL DEFAULT 0,
-            foreground varchar(7) NOT NULL DEFAULT '#12334b',
+            foreground varchar(7) NOT NULL DEFAULT '#000000',
             background varchar(7) NOT NULL DEFAULT '#ffffff',
             style varchar(12) NOT NULL DEFAULT 'square',
             logo_id bigint(20) unsigned NOT NULL DEFAULT 0,
             logo_size smallint(5) unsigned NOT NULL DEFAULT 18,
             logo_x smallint(5) NOT NULL DEFAULT 0,
             logo_y smallint(5) NOT NULL DEFAULT 0,
+            logo_mode varchar(12) NOT NULL DEFAULT 'auto',
             created_at datetime NOT NULL,
             updated_at datetime NOT NULL,
             PRIMARY KEY  (id),
@@ -99,7 +100,7 @@ final class Dynamic_QR_Codes {
         // Verify the additive migration actually completed before recording its version.
         if ($a === $links && $b === $stats) {
             $columns = $wpdb->get_col("SHOW COLUMNS FROM $links", 0);
-            $required = ['expired_destination','logo_size','logo_x','logo_y'];
+            $required = ['expired_destination','logo_size','logo_x','logo_y','logo_mode'];
             if (is_array($columns) && !array_diff($required, $columns)) {
                 update_option('kqr_schema_version', self::VERSION, false);
             }
@@ -183,7 +184,7 @@ final class Dynamic_QR_Codes {
                 }
             }
             if (self::destination_conflicts_prefix(self::expiry_settings()['destination'], $prefix)) {
-                return self::fail('The global expired landing page uses that path. Choose a different prefix.');
+                return self::fail('The global fallback landing page uses that path. Choose a different prefix.');
             }
         }
         $new = ['prefix'=>$prefix,'aliases'=>array_values(array_unique(array_merge($old['aliases'], [$prefix])))];
@@ -224,9 +225,9 @@ final class Dynamic_QR_Codes {
         return array_merge([
             'id' => 0, 'slug' => '', 'title' => '', 'destination' => '', 'status_code' => 302,
             'enabled' => 1, 'expires_on' => '', 'expired_destination' => '', 'forward_utm' => 0,
-            'foreground' => '#12334b', 'background' => '#ffffff', 'style' => 'square', 'logo_id' => 0,
-            'logo_size' => 18, 'logo_x' => 0, 'logo_y' => 0,
-        ], array_intersect_key(is_array($appearance) ? $appearance : [], array_flip(['foreground','background','style','logo_id','logo_size','logo_x','logo_y'])));
+            'foreground' => '#000000', 'background' => '#ffffff', 'style' => 'square', 'logo_id' => 0,
+            'logo_size' => 18, 'logo_x' => 0, 'logo_y' => 0, 'logo_mode' => 'auto',
+        ], array_intersect_key(is_array($appearance) ? $appearance : [], array_flip(['foreground','background','style','logo_id','logo_size','logo_x','logo_y','logo_mode'])));
     }
 
     private static function state($row) {
@@ -288,7 +289,7 @@ final class Dynamic_QR_Codes {
         }
         $destination = trim((string)$data['destination']);
         if ($destination !== '' && !($destination = self::valid_url($destination))) {
-            return self::fail('Enter a full HTTP or HTTPS expired-link destination, not a short link created by Dynamic QR Codes on this site.');
+            return self::fail('Enter a full HTTP or HTTPS fallback destination, not a managed short link on this site.');
         }
         if (!in_array($data['override'], [0,1,'0','1',true,false], true)) { return self::fail('Invalid global override.'); }
         $override = (int)$data['override'];
@@ -313,8 +314,15 @@ final class Dynamic_QR_Codes {
     private static function validate($input, $old = null) {
         if (!is_array($input)) { return self::fail('A link object is required.'); }
         // Old rows may have been fetched just before an additive schema upgrade.
-        $row = $old ? array_merge(['expired_destination'=>'','logo_size'=>18,'logo_x'=>0,'logo_y'=>0], $old) : self::defaults();
-        $fields = ['slug','title','destination','status_code','enabled','expires_on','expired_destination','forward_utm','foreground','background','style','logo_id','logo_size','logo_x','logo_y'];
+        $row = $old ? array_merge(['expired_destination'=>'','logo_size'=>18,'logo_x'=>0,'logo_y'=>0,'logo_mode'=>'auto'], $old) : self::defaults();
+        // Keep the original API field for compatibility and accept a clearer alias.
+        if (array_key_exists('fallback_destination', $input)) {
+            if (array_key_exists('expired_destination', $input) && $input['expired_destination'] !== $input['fallback_destination']) {
+                return self::fail('Provide only one fallback destination or matching values.');
+            }
+            $input['expired_destination'] = $input['fallback_destination'];
+        }
+        $fields = ['slug','title','destination','status_code','enabled','expires_on','expired_destination','forward_utm','foreground','background','style','logo_id','logo_size','logo_x','logo_y','logo_mode'];
         foreach ($fields as $key) {
             if (array_key_exists($key, $input)) {
                 if (!is_scalar($input[$key])) { return self::fail('Invalid value for ' . $key . '.'); }
@@ -330,14 +338,14 @@ final class Dynamic_QR_Codes {
         $title = sanitize_text_field((string) $row['title']);
         if ($title === '' || strlen($title) > 190) { return self::fail('Enter a campaign name of up to 190 bytes.'); }
         $dest = self::valid_url(trim((string) $row['destination']));
-        if (!$dest) { return self::fail('Enter a complete HTTP or HTTPS destination, not another short link created by Dynamic QR Codes on this site.'); }
+        if (!$dest) { return self::fail('Enter a complete HTTP or HTTPS destination, not another managed short link on this site.'); }
         if (!in_array((string) $row['status_code'], ['301','302','307','308'], true)) { return self::fail('Invalid redirect type.'); }
         $expiry = (string) $row['expires_on'];
         if ($expiry !== '' && (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $expiry, $m) ||
             !checkdate((int)$m[2], (int)$m[3], (int)$m[1]))) { return self::fail('Invalid expiration date.'); }
         $expired_destination = trim((string)($row['expired_destination'] ?? ''));
         if ($expired_destination !== '' && !($expired_destination = self::valid_url($expired_destination))) {
-            return self::fail('Enter a full HTTP or HTTPS expired-link destination, not a short link created by Dynamic QR Codes on this site.');
+            return self::fail('Enter a full HTTP or HTTPS fallback destination, not a managed short link on this site.');
         }
         $fg = strtolower((string) $row['foreground']);
         $bg = strtolower((string) $row['background']);
@@ -356,6 +364,7 @@ final class Dynamic_QR_Codes {
             if ($number === false) { return self::fail('Logo size must be 8–22%; horizontal and vertical offsets must be −25% to +25%.'); }
             $layout[$field] = $number;
         }
+        if (!in_array($row['logo_mode'], ['auto','compact'], true)) { return self::fail('Invalid centered logo format.'); }
         foreach (['enabled','forward_utm'] as $flag) {
             if (!in_array($row[$flag], [0,1,'0','1',true,false], true)) { return self::fail('Invalid value for ' . $flag . '.'); }
         }
@@ -364,7 +373,7 @@ final class Dynamic_QR_Codes {
             'status_code' => (int) $row['status_code'], 'enabled' => (int) $row['enabled'],
             'expires_on' => $expiry, 'expired_destination' => $expired_destination, 'forward_utm' => (int) $row['forward_utm'],
             'foreground' => $fg, 'background' => $bg, 'style' => $row['style'], 'logo_id' => $logo,
-            'logo_size' => $layout['logo_size'], 'logo_x' => $layout['logo_x'], 'logo_y' => $layout['logo_y'],
+            'logo_size' => $layout['logo_size'], 'logo_x' => $layout['logo_x'], 'logo_y' => $layout['logo_y'], 'logo_mode' => $row['logo_mode'],
         ];
     }
 
@@ -393,6 +402,15 @@ final class Dynamic_QR_Codes {
         return self::get($id);
     }
 
+    // Resolve routing independently of HTTP output for staging verification.
+    private static function route_target($row, $global = null) {
+        $fallback = self::state($row) !== 'Active';
+        $destination = $fallback ? self::expired_target($row, $global) : self::valid_url($row['destination']);
+        $code = $fallback ? 302 : (int) $row['status_code'];
+        if (!in_array($code, [301,302,307,308], true)) { $code = 302; }
+        return ['destination'=>$destination, 'code'=>$destination ? $code : 410, 'fallback'=>$fallback];
+    }
+
     public static function redirect() {
         $slug = get_query_var('kqr', '');
         if ($slug === '' || !is_string($slug)) { return; }
@@ -406,13 +424,13 @@ final class Dynamic_QR_Codes {
         }
         $row = preg_match('/^[a-z0-9][a-z0-9-]{0,79}$/D', $slug) ? self::by_slug($slug) : null;
         if (!$row) { wp_die('This short link does not exist.', 'Link not found', ['response' => 404]); }
-        $state = self::state($row);
-        if ($state === 'Paused') { wp_die('This short link is no longer available.', 'Link unavailable', ['response' => 410]); }
-        $expired = $state === 'Expired';
-        $dest = $expired ? self::expired_target($row) : self::valid_url($row['destination']);
+        // Inactive (legacy API state "Paused") and expired links share fallback routing.
+        $route = self::route_target($row);
+        $fallback = $route['fallback'];
+        $dest = $route['destination'];
         if (!$dest) { wp_die('The link destination is unavailable.', 'Link unavailable', ['response' => 410]); }
         // Never transmit campaign tracking parameters to a replacement expiration page.
-        if (!$expired && (int) $row['forward_utm']) {
+        if (!$fallback && (int) $row['forward_utm']) {
             $query = [];
             parse_str((string) wp_parse_url($dest, PHP_URL_QUERY), $query);
             foreach (['utm_source','utm_medium','utm_campaign','utm_term','utm_content','utm_id'] as $key) {
@@ -421,9 +439,8 @@ final class Dynamic_QR_Codes {
                 }
             }
         }
-        // An expired-link landing page is always temporary and can be changed later.
-        $code = $expired ? 302 : (int) $row['status_code'];
-        if (!in_array($code, [301,302,307,308], true)) { $code = 302; }
+        // Fallback landing pages are always temporary and can be changed later.
+        $code = $route['code'];
         // Destination is explicitly configured by an authenticated administrator; external redirects are intentional.
         if (wp_redirect($dest, $code, 'Dynamic QR Codes')) {
             if ($method === 'GET') {
@@ -468,7 +485,7 @@ final class Dynamic_QR_Codes {
         $row = self::persist($input, $old);
         if (is_wp_error($row)) { wp_die(esc_html($row->get_error_message()), 'Could not save', ['back_link' => true, 'response' => 400]); }
         if (isset($input['brand_default'])) {
-            update_option('kqr_brand_defaults', array_intersect_key($row, array_flip(['foreground','background','style','logo_id','logo_size','logo_x','logo_y'])), false);
+            update_option('kqr_brand_defaults', array_intersect_key($row, array_flip(['foreground','background','style','logo_id','logo_size','logo_x','logo_y','logo_mode'])), false);
         }
         wp_safe_redirect(self::admin_url(['edit' => $row['id'], 'saved' => 1])); exit;
     }
@@ -579,7 +596,9 @@ final class Dynamic_QR_Codes {
         $row['state'] = self::state($row);
         $row['expired_destination'] = (string)($row['expired_destination'] ?? '');
         $row['effective_expired_destination'] = self::expired_target($row) ?: '';
-        $row += ['logo_size'=>18,'logo_x'=>0,'logo_y'=>0];
+        $row['fallback_destination'] = $row['expired_destination'];
+        $row['effective_fallback_destination'] = $row['effective_expired_destination'];
+        $row += ['logo_size'=>18,'logo_x'=>0,'logo_y'=>0,'logo_mode'=>'auto'];
         foreach (['id','enabled','forward_utm','logo_id','logo_size','logo_x','logo_y','status_code','visits'] as $key) {
             if (isset($row[$key])) { $row[$key] = (int) $row[$key]; }
         }
@@ -659,7 +678,7 @@ final class Dynamic_QR_Codes {
         ?>
         <div class="wrap kqr">
             <div class="kqr-head">
-                <div><div class="kqr-brand"><span class="dashicons dashicons-admin-links"></span> QR CODE MANAGER</div><h1>Dynamic QR Codes</h1><p>Branded QR codes and editable redirects on your own domain.</p></div>
+                <div><div class="kqr-brand"><span class="dashicons dashicons-admin-links"></span> <?php echo esc_html(get_bloginfo('name') ?: 'WordPress'); ?></div><h1>Dynamic QR Codes</h1><p>Branded QR codes and editable redirects on your own domain.</p></div>
                 <div class="kqr-head-actions">
                     <?php if (!$settings): ?><a class="button" href="<?php echo esc_url(self::admin_url(['settings'=>1])); ?>">Settings</a><?php endif; ?>
                     <?php if ($row || $settings): ?><a class="button" href="<?php echo esc_url(self::admin_url()); ?>">All links</a><?php else: ?><a class="button button-primary kqr-primary" href="<?php echo esc_url(self::admin_url(['new'=>1])); ?>">+ Create link</a><?php endif; ?>
@@ -678,7 +697,7 @@ final class Dynamic_QR_Codes {
         $prefix = self::prefix_settings();
         ?>
         <?php if (isset($_GET['prefix_saved'])): ?><div class="notice notice-success is-dismissible"><p>Short link prefix saved. Previous prefixes remain valid.</p></div><?php endif; ?>
-        <?php if (isset($_GET['settings_saved'])): ?><div class="notice notice-success is-dismissible"><p>Expiration settings saved.</p></div><?php endif; ?>
+        <?php if (isset($_GET['settings_saved'])): ?><div class="notice notice-success is-dismissible"><p>Fallback settings saved.</p></div><?php endif; ?>
         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="kqr-panel kqr-settings kqr-prefix-settings">
             <input type="hidden" name="action" value="kqr_save_prefix">
             <?php wp_nonce_field('kqr_save_prefix'); ?>
@@ -695,12 +714,12 @@ final class Dynamic_QR_Codes {
         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="kqr-panel kqr-settings">
             <input type="hidden" name="action" value="kqr_save_settings">
             <?php wp_nonce_field('kqr_save_settings'); ?>
-            <h2>Expired link settings</h2>
-            <label for="kqr-global-expired">Default expired landing page URL</label>
-            <input type="url" id="kqr-global-expired" name="destination" maxlength="4000" value="<?php echo esc_attr($settings['destination']); ?>" placeholder="https://example.com/link-expired/">
-            <p class="description">Used for expired links that have no individual landing page. Leave blank for the standard 410 unavailable response.</p>
-            <label class="kqr-check"><input type="checkbox" id="kqr-global-override" name="override" value="1" <?php checked($settings['override'],1); ?>> Override every expired link's individual landing page</label>
-            <p class="description">When enabled, all expired links use the global URL (which is required). Active links and paused links are unaffected. Expired landing pages use temporary 302 redirects.</p>
+            <h2>Fallback landing pages</h2>
+            <label for="kqr-global-expired">Global fallback landing page URL</label>
+            <input type="url" id="kqr-global-expired" name="destination" maxlength="4000" value="<?php echo esc_attr($settings['destination']); ?>" placeholder="https://example.com/link-unavailable/">
+            <p class="description">Used for inactive or expired links that have no individual fallback URL. Leave blank for the standard 410 unavailable response when no per-link fallback exists.</p>
+            <label class="kqr-check"><input type="checkbox" id="kqr-global-override" name="override" value="1" <?php checked($settings['override'],1); ?>> Override all individual fallback URLs</label>
+            <p class="description">When enabled, every inactive or expired link uses the global URL (which is required). Active links are unaffected. Fallback redirects always use HTTP 302.</p>
             <div class="kqr-actions"><button type="submit" class="button button-primary kqr-primary">Save settings</button><a class="button" href="<?php echo esc_url(self::admin_url()); ?>">Back to links</a></div>
         </form>
         <?php
@@ -732,7 +751,7 @@ final class Dynamic_QR_Codes {
             </div>
             <div class="kqr-table-scroll"><table class="kqr-table"><thead><tr><th>Campaign / short link</th><th>Destination</th><th>Status</th><th>Visits</th><th></th></tr></thead><tbody>
             <?php foreach ($rows as $item): $state = self::state($item); ?>
-                <tr><td><strong><a href="<?php echo esc_url(self::admin_url(['edit'=>$item['id']])); ?>"><?php echo esc_html($item['title']); ?></a></strong><span class="kqr-muted kqr-url"><?php echo esc_html(self::short_url($item['slug'])); ?></span></td><td><span class="kqr-url"><?php echo esc_html($item['destination']); ?></span></td><td><span class="kqr-status <?php echo esc_attr(strtolower($state)); ?>"><?php echo esc_html($state); ?></span></td><td><?php echo esc_html(number_format_i18n((int)$item['visits'])); ?></td><td><a class="button" href="<?php echo esc_url(self::admin_url(['edit'=>$item['id']])); ?>">Manage</a></td></tr>
+                <tr><td><strong><a href="<?php echo esc_url(self::admin_url(['edit'=>$item['id']])); ?>"><?php echo esc_html($item['title']); ?></a></strong><span class="kqr-muted kqr-url"><?php echo esc_html(self::short_url($item['slug'])); ?></span></td><td><span class="kqr-url"><?php echo esc_html($item['destination']); ?></span></td><td><span class="kqr-status <?php echo esc_attr(strtolower($state)); ?>"><?php echo esc_html($state === 'Paused' ? 'Inactive' : $state); ?></span></td><td><?php echo esc_html(number_format_i18n((int)$item['visits'])); ?></td><td><a class="button" href="<?php echo esc_url(self::admin_url(['edit'=>$item['id']])); ?>">Manage</a></td></tr>
             <?php endforeach; ?>
             <?php if (!$rows): ?><tr><td colspan="5" class="kqr-empty"><?php echo $search ? 'No matching links.' : 'No QR codes yet. Create your first campaign to get started.'; ?></td></tr><?php endif; ?>
             </tbody></table></div>
@@ -751,30 +770,33 @@ final class Dynamic_QR_Codes {
             <div class="kqr-editor">
                 <div class="kqr-fields">
                     <section class="kqr-panel"><h2><?php echo $id ? 'Edit campaign' : 'New campaign'; ?></h2>
-                        <label for="kqr-title">Campaign name</label><input id="kqr-title" name="title" required maxlength="190" value="<?php echo esc_attr($r['title']); ?>" placeholder="Christmas outreach">
-                        <label for="kqr-slug">Short link slug</label><input id="kqr-slug" name="slug" required maxlength="80" pattern="[a-z0-9][a-z0-9\-]{0,79}" <?php wp_readonly($id > 0); ?> value="<?php echo esc_attr($r['slug']); ?>" placeholder="christmas">
+                        <label for="kqr-title">Campaign name</label><input id="kqr-title" name="title" required maxlength="190" value="<?php echo esc_attr($r['title']); ?>" placeholder="Example campaign">
+                        <label for="kqr-slug">Short link slug</label><input id="kqr-slug" name="slug" required maxlength="80" pattern="[a-z0-9][a-z0-9\-]{0,79}" <?php wp_readonly($id > 0); ?> value="<?php echo esc_attr($r['slug']); ?>" placeholder="my-link">
                         <div class="kqr-short"><code id="kqr-short-url"><?php echo esc_html($id ? self::short_url($r['slug']) : 'Enter a slug'); ?></code><button type="button" class="button" id="kqr-copy">Copy</button></div>
                         <p class="description">The slug is locked after saving so printed codes keep working.</p>
-                        <label for="kqr-dest">Destination URL</label><input id="kqr-dest" name="destination" type="url" maxlength="4000" required value="<?php echo esc_attr($r['destination']); ?>" placeholder="https://example.com/contact">
+                        <label for="kqr-dest">Destination URL</label><input id="kqr-dest" name="destination" type="url" maxlength="4000" required value="<?php echo esc_attr($r['destination']); ?>" placeholder="https://example.com/landing-page/">
                         <div class="kqr-pair"><div><label for="kqr-code">Redirect</label><select id="kqr-code" name="status_code"><?php foreach ([302=>'302 · Temporary (recommended)',307=>'307 · Temporary',301=>'301 · Permanent',308=>'308 · Permanent'] as $code=>$label): ?><option value="<?php echo esc_attr($code); ?>" <?php selected($r['status_code'],$code); ?>><?php echo esc_html($label); ?></option><?php endforeach; ?></select></div><div><label for="kqr-expiry">Expires after (optional)</label><input id="kqr-expiry" type="date" name="expires_on" value="<?php echo esc_attr($r['expires_on']); ?>"></div></div>
                         <p class="description">Expiration uses your WordPress timezone. Permanent redirects can be cached and should not be used for editable campaigns.</p>
-                        <label for="kqr-expired-destination">Expired landing page URL (optional)</label>
+                        <label for="kqr-expired-destination">Fallback landing page URL (optional)</label>
                         <input id="kqr-expired-destination" name="expired_destination" type="url" maxlength="4000" value="<?php echo esc_attr($r['expired_destination'] ?? ''); ?>" placeholder="Use global default">
-                        <p class="description">Redirects here with HTTP 302 after the expiration date. Leave blank to use the global default. <a href="<?php echo esc_url(self::admin_url(['settings'=>1])); ?>">Global expiration settings</a>.</p>
-                        <?php if ($expiration['override']): ?><p class="kqr-expiry-note">Global override is enabled: expired links use <?php echo esc_html($expiration['destination']); ?> regardless of the individual URL.</p>
+                        <p class="description">Redirects here with HTTP 302 when this link is inactive or expired. Leave blank to use the global default. <a href="<?php echo esc_url(self::admin_url(['settings'=>1])); ?>">Global fallback settings</a>.</p>
+                        <?php if ($expiration['override']): ?><p class="kqr-expiry-note">Global override is enabled: inactive or expired links use <?php echo esc_html($expiration['destination']); ?> regardless of the individual URL.</p>
                         <?php elseif ($expiration['destination'] !== ''): ?><p class="kqr-muted kqr-break">Global default: <?php echo esc_html($expiration['destination']); ?></p>
                         <?php endif; ?>
                         <label class="kqr-check"><input type="checkbox" name="enabled" value="1" <?php checked($r['enabled'],1); ?>> Link is active</label>
                         <label class="kqr-check"><input type="checkbox" name="forward_utm" value="1" <?php checked($r['forward_utm'],1); ?>> Forward standard UTM parameters not already present at destination</label>
                     </section>
                     <section class="kqr-panel"><h2>QR appearance</h2><p class="kqr-muted">Choose a brand palette or customize the colors. Every code uses high error correction and a four-module quiet zone.</p>
-                        <div class="kqr-palettes"><button type="button" data-fg="#000000" data-bg="#ffffff" title="Classic"><span style="background:#000000"></span>Classic</button><button type="button" data-fg="#12334b" data-bg="#ffffff"><span style="background:#12334b"></span>Navy blue</button><button type="button" data-fg="#164b3b" data-bg="#f5f8ed"><span style="background:#164b3b"></span>Forest</button><button type="button" data-fg="#4b2942" data-bg="#fff8ee"><span style="background:#4b2942"></span>Plum</button></div>
+                        <div class="kqr-palettes"><button type="button" data-fg="#000000" data-bg="#ffffff" title="Classic"><span style="background:#000000"></span>Classic</button><button type="button" data-fg="#12334b" data-bg="#ffffff"><span style="background:#12334b"></span>Navy</button><button type="button" data-fg="#164b3b" data-bg="#f5f8ed"><span style="background:#164b3b"></span>Forest</button><button type="button" data-fg="#4b2942" data-bg="#fff8ee"><span style="background:#4b2942"></span>Plum</button></div>
                         <div class="kqr-pair"><div><label for="kqr-fg">Foreground</label><div class="kqr-color"><input type="color" id="kqr-fg" name="foreground" value="<?php echo esc_attr($r['foreground']); ?>"><span id="kqr-fg-hex"></span></div></div><div><label for="kqr-bg">Background</label><div class="kqr-color"><input type="color" id="kqr-bg" name="background" value="<?php echo esc_attr($r['background']); ?>"><span id="kqr-bg-hex"></span></div></div></div>
                         <label for="kqr-style">Module style</label><select id="kqr-style" name="style"><?php foreach (['square'=>'Square (most reliable)','rounded'=>'Rounded','dots'=>'Dots'] as $value=>$label): ?><option value="<?php echo esc_attr($value); ?>" <?php selected($r['style'],$value); ?>><?php echo esc_html($label); ?></option><?php endforeach; ?></select>
                         <label>Logo (optional)</label><input type="hidden" id="kqr-logo" name="logo_id" value="<?php echo esc_attr($r['logo_id']); ?>">
                         <div class="kqr-logo-controls"><button class="button" id="kqr-pick-logo" type="button">Choose media</button><button class="button" id="kqr-remove-logo" type="button">Remove logo</button><span id="kqr-logo-label" class="kqr-muted"></span></div>
                         <p class="description">Use a local PNG, JPEG or WebP logo. High contrast and a simple logo work best.</p>
                         <div class="kqr-logo-layout">
+                            <label for="kqr-logo-mode">Centered logo format</label>
+                            <select id="kqr-logo-mode" name="logo_mode"><option value="auto" <?php selected($r['logo_mode'] ?? 'auto','auto'); ?>>Adaptive QR (clear centered logo)</option><option value="compact" <?php selected($r['logo_mode'] ?? 'auto','compact'); ?>>Compact QR (integrated patterns)</option></select>
+                            <p class="description">Adaptive QR selects a standard matrix size for a clear, exactly centered logo. Compact QR keeps the smaller matrix where possible and integrates necessary alignment patterns into the logo. Both preserve centering; custom offsets use clear regions.</p>
                             <label for="kqr-logo-size">Logo size <output id="kqr-logo-size-value" for="kqr-logo-size"><?php echo esc_html($r['logo_size'] ?? 18); ?>%</output></label>
                             <input type="range" id="kqr-logo-size" name="logo_size" min="8" max="22" step="1" value="<?php echo esc_attr($r['logo_size'] ?? 18); ?>">
                             <div class="kqr-pair">
@@ -782,7 +804,7 @@ final class Dynamic_QR_Codes {
                                 <div><label for="kqr-logo-y">Vertical offset <output id="kqr-logo-y-value" for="kqr-logo-y"><?php echo esc_html($r['logo_y'] ?? 0); ?>%</output></label><input type="range" id="kqr-logo-y" name="logo_y" min="-25" max="25" step="1" value="<?php echo esc_attr($r['logo_y'] ?? 0); ?>"><div class="kqr-range-ends"><span>Up</span><span>Down</span></div></div>
                             </div>
                             <div class="kqr-logo-controls"><button type="button" id="kqr-logo-center" class="button">Center logo</button><button type="button" id="kqr-logo-safe" class="button">Find safe position</button><button type="button" id="kqr-logo-reset" class="button">Reset size &amp; position</button></div>
-                            <p class="description">Size is approximately a percentage of the QR matrix width. 0% offsets center the logo exactly. Positions that overlap essential QR patterns are blocked; use Find safe position if needed.</p>
+                            <p class="description">Size is approximately a percentage of the QR matrix width. Zero offsets center the logo exactly. The adaptive format fits the logo at the center if needed. Only unsafe custom offsets are blocked.</p>
                         </div>
                         <label class="kqr-check"><input type="checkbox" name="brand_default" value="1"> Use this appearance as the default for new codes</label>
                     </section>

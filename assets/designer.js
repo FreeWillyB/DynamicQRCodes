@@ -14,15 +14,15 @@
     return (luminance(bg) + .05) / (luminance(fg) + .05);
   }
   // Exact centering on an odd-width matrix, with offsets snapped to whole modules.
-  // Never cover timing, finder, format or alignment modules. Size controls the
-  // bounded square (including padding) as an approximate percent of matrix width.
+  // Size controls the bounded square (including padding) as an approximate percent
+  // of matrix width. The QR version can adapt to keep the image centered.
   const DEFAULT_LAYOUT = {size: 18, x: 0, y: 0};
   function validLayout(layout) {
     return layout && Number.isInteger(layout.size) && layout.size >= 8 && layout.size <= 22 &&
       Number.isInteger(layout.x) && layout.x >= -25 && layout.x <= 25 &&
       Number.isInteger(layout.y) && layout.y >= -25 && layout.y <= 25;
   }
-  function logoArea(matrix, layout = DEFAULT_LAYOUT) {
+  function logoBox(matrix, layout = DEFAULT_LAYOUT) {
     if (!validLayout(layout)) throw new Error("Invalid logo size or position.");
     const n = matrix.size, center = (n - 1) / 2;
     // Select the nearest odd module width, so an unshifted logo is exactly centered.
@@ -30,6 +30,12 @@
     const x = Math.round(center + n * layout.x / 100) - (side - 1) / 2;
     const y = Math.round(center + n * layout.y / 100) - (side - 1) / 2;
     if (x < 0 || y < 0 || x + side > n || y + side > n) return null;
+    return {x, y, side};
+  }
+  function logoArea(matrix, layout = DEFAULT_LAYOUT) {
+    const box = logoBox(matrix, layout);
+    if (!box) return null;
+    const {x, y, side} = box;
     for (let j = y; j < y + side; j++) {
       for (let i = x; i < x + side; i++) if (matrix.fixed[j][i]) return null;
     }
@@ -50,8 +56,60 @@
     }
     return best;
   }
+  const structuralCache = new Map();
+  function structure(version) {
+    if (!structuralCache.has(version)) structuralCache.set(version, root.KQRStructure(version));
+    return structuralCache.get(version);
+  }
+  function fixedFraction(matrix, area) {
+    let fixed = 0;
+    for (let y = area.y; y < area.y + area.side; y++) {
+      for (let x = area.x; x < area.x + area.side; x++) if (matrix.fixed[y][x]) fixed++;
+    }
+    return fixed / (area.side * area.side);
+  }
+  // QR versions are standard ISO/IEC 18004 matrix sizes, not altered data or
+  // alignment layouts. Choose a clear center without moving the requested logo.
+  function selectLogoMatrix(value, base, layout = DEFAULT_LAYOUT, mode = "auto", encodeVersion = v => root.KQRMatrix(value, v)) {
+    if (!validLayout(layout)) throw new Error("Invalid logo size or position.");
+    if (!["auto", "compact"].includes(mode)) throw new Error("Invalid logo rendering mode.");
+    const centered = layout.x === 0 && layout.y === 0;
+    const baseArea = logoArea(base, layout);
+    if (baseArea) return {matrix:base, layout:{...layout}, integrated:false, expanded:false, fitted:false};
+    // Custom offsets retain the strict functional-module protection.
+    if (!centered) return null;
+    const box = logoBox(base, layout);
+    // Do not let a central alignment pattern swallow a tiny logo entirely.
+    if (mode === "compact" && box && fixedFraction(base, box) <= .35) {
+      return {matrix:base, layout:{...layout}, integrated:true, expanded:false, fitted:false};
+    }
+    const min = base.version || (base.size - 17) / 4;
+    function fit(request) {
+      for (let v = min; v <= 40; v++) {
+        const mask = v === min ? base : structure(v);
+        if (!logoArea(mask, request)) continue;
+        const matrix = v === min ? base : encodeVersion(v);
+        return {matrix, layout:{...request}, integrated:false, expanded:v > min, fitted:request.size !== layout.size};
+      }
+      return null;
+    }
+    // First preserve the requested size, then try a smaller fully visible logo
+    // if no standard matrix version has sufficient clear central space.
+    const full = fit(layout);
+    if (full) return full;
+    for (let size = layout.size - 1; size >= 8; size--) {
+      const smaller = fit({...layout,size});
+      if (smaller) return smaller;
+    }
+    // Dense matrices can have unavoidable central functional patterns.
+    // Integrate these patterns on top of a geometrically centered image instead
+    // of suppressing the image or moving it. All light and dark fixed cells
+    // are repainted exactly as in the original encoded matrix.
+    if (box) return {matrix:base, layout:{...layout}, integrated:true, expanded:false, fitted:false};
+    throw new Error("Could not determine a centered logo area.");
+  }
   function renderSvg(matrix, options) {
-    const {fg, bg, style, logo, layout = DEFAULT_LAYOUT} = options;
+    const {fg, bg, style, logo, layout = DEFAULT_LAYOUT, integrated = false} = options;
     if (contrast(fg, bg) < 4.5) throw new Error("Use a dark foreground and light background with at least 4.5:1 contrast.");
     if (!["square", "rounded", "dots"].includes(style)) throw new Error("Invalid module style.");
     const n = matrix.size, w = n + QUIET * 2;
@@ -59,8 +117,9 @@
     if (logo) {
       if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(logo.data) || !Number.isFinite(logo.width) ||
           !Number.isFinite(logo.height) || logo.width <= 0 || logo.height <= 0) throw new Error("Invalid logo.");
-      area = logoArea(matrix, layout);
-      if (!area) throw new Error("Logo overlaps an essential QR pattern. Move it, reduce its size, or choose Find safe position.");
+      if (integrated && (layout.x !== 0 || layout.y !== 0)) throw new Error("Integrated rendering requires a centered logo.");
+      area = integrated ? logoBox(matrix, layout) : logoArea(matrix, layout);
+      if (!area) throw new Error("Logo overlaps an essential QR pattern. Center it, move it, reduce its size, or choose Find safe position.");
     }
     let shapes = "", path = "";
     for (let y = 0; y < n; y++) {
@@ -84,10 +143,21 @@
       const iw = logo.width * factor, ih = logo.height * factor;
       const x = area.x + QUIET, y = area.y + QUIET;
       svg += `<rect x="${x}" y="${y}" width="${area.side}" height="${area.side}" fill="${bg}"/><image x="${x + (area.side - iw) / 2}" y="${y + (area.side - ih) / 2}" width="${iw}" height="${ih}" xlink:href="${logo.data}"/>`;
+      if (integrated) {
+        let light = "", dark = "";
+        for (let row = area.y; row < area.y + area.side; row++) {
+          for (let col = area.x; col < area.x + area.side; col++) {
+            if (!matrix.fixed[row][col]) continue;
+            const cell = `M${col+QUIET} ${row+QUIET}h1v1h-1z`;
+            if (matrix.modules[row][col]) dark += cell; else light += cell;
+          }
+        }
+        svg += `<g shape-rendering="crispEdges"><path fill="${bg}" d="${light}"/><path fill="${fg}" d="${dark}"/></g>`;
+      }
     }
-    return {svg: svg + "</svg>", width: w, area};
+    return {svg: svg + "</svg>", width: w, area, integrated};
   }
-  const api = {contrast, logoArea, findSafePlacement, renderSvg};
+  const api = {contrast, logoBox, logoArea, findSafePlacement, selectLogoMatrix, renderSvg};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.KQRDesigner = api;
   if (typeof document === "undefined") return;
@@ -107,7 +177,7 @@
   if (!form) return;
   const preview = $("kqr-preview"), message = $("kqr-message"), png = $("kqr-png"), svgButton = $("kqr-svg");
   const slug = $("kqr-slug"), fg = $("kqr-fg"), bg = $("kqr-bg"), style = $("kqr-style"), logoId = $("kqr-logo");
-  const logoSize = $("kqr-logo-size"), logoX = $("kqr-logo-x"), logoY = $("kqr-logo-y");
+  const logoSize = $("kqr-logo-size"), logoX = $("kqr-logo-x"), logoY = $("kqr-logo-y"), logoMode = $("kqr-logo-mode");
   function logoLayout() {
     return {size: Number(logoSize.value), x: Number(logoX.value), y: Number(logoY.value)};
   }
@@ -118,8 +188,16 @@
   function url() { return cfg.urlTemplate.replace("KQRPLACEHOLDER", slug.value); }
   function getMatrix() {
     const value = url();
-    if (!matrixCache || matrixCache.value !== value) matrixCache = {value, matrix: root.KQRMatrix(value)};
+    if (!matrixCache || matrixCache.value !== value) {
+      const matrix = root.KQRMatrix(value);
+      matrixCache = {value, matrix, versions:new Map([[matrix.version,matrix]])};
+    }
     return matrixCache.matrix;
+  }
+  function getVersionMatrix(version) {
+    getMatrix();
+    if (!matrixCache.versions.has(version)) matrixCache.versions.set(version, root.KQRMatrix(matrixCache.value, version));
+    return matrixCache.versions.get(version);
   }
   function formatOffset(value) { return (value > 0 ? "+" : "") + value + "%"; }
   function updateLogoLabels() {
@@ -195,23 +273,33 @@
     setMessage("Generating preview…");
     try {
       const value = url();
-      const matrix = getMatrix();
+      const base = getMatrix();
       const logo = await localLogo(logoId.value);
       if (version !== renderVersion) return;
       const layout = logoLayout();
-      // Show the undecorated code while invalid logo placement is being corrected.
-      if (logo && !logoArea(matrix, layout)) {
-        showPreview(renderSvg(matrix, {fg: fg.value, bg: bg.value, style: style.value}), value);
-        setMessage("Logo overlaps an essential QR pattern. Move it, reduce its size, or choose Find safe position. Downloads are disabled.", true);
+      const design = logo ? selectLogoMatrix(value, base, layout, logoMode.value, getVersionMatrix) :
+        {matrix:base, layout, integrated:false, expanded:false, fitted:false};
+      // Only custom offsets can be blocked: centered logos always use an
+      // alternate standard version or integrated functional patterns.
+      if (!design) {
+        showPreview(renderSvg(base, {fg: fg.value, bg: bg.value, style: style.value}), value);
+        setMessage("Custom logo overlaps an essential QR pattern. Center the logo or choose Find safe position. Downloads are disabled.", true);
         return;
       }
-      const result = renderSvg(matrix, {fg: fg.value, bg: bg.value, style: style.value, logo, layout});
+      const matrix = design.matrix;
+      const result = renderSvg(matrix, {fg: fg.value, bg: bg.value, style: style.value, logo, layout:design.layout, integrated:design.integrated});
       result.slug = slug.value;
       result.bg = bg.value;
       current = result;
       showPreview(result, value);
-      setMessage("High error correction · " + matrix.size + " × " + matrix.size + " modules" +
-        (result.area ? (layout.x === 0 && layout.y === 0 ? " · Logo centered" : " · Custom logo position") : ""));
+      let note = "High error correction · " + matrix.size + " × " + matrix.size + " modules";
+      if (result.area) {
+        note += layout.x === 0 && layout.y === 0 ? " · Logo centered" : " · Custom logo position";
+        if (design.expanded) note += " · Standard QR version expanded for clear center";
+        if (design.fitted) note += " · Logo fitted to " + design.layout.size + "% to preserve patterns";
+        if (design.integrated) note += " · QR patterns integrated into logo";
+      }
+      setMessage(note);
       setEnabled(saved);
     } catch (err) {
       if (version !== renderVersion) return;
@@ -227,7 +315,7 @@
     setEnabled(false);
     updateTimer = setTimeout(refresh, 120);
   }
-  for (const input of [slug, fg, bg, style, logoId, logoSize, logoX, logoY]) {
+  for (const input of [slug, fg, bg, style, logoId, logoSize, logoX, logoY, logoMode]) {
     input.addEventListener("input", queue);
     input.addEventListener("change", queue);
   }
@@ -238,14 +326,21 @@
   $("kqr-logo-reset").addEventListener("click", () => {
     logoSize.value = "18";
     logoX.value = logoY.value = "0";
+    logoMode.value = "auto";
     queue();
   });
   $("kqr-logo-safe").addEventListener("click", () => {
     if (!SLUG.test(slug.value) || !Number(logoId.value)) return;
     try {
+      const layout = logoLayout();
+      if (layout.x === 0 && layout.y === 0) {
+        logoMode.value = "auto";
+        queue();
+        return;
+      }
       const matrix = getMatrix();
-      const safe = findSafePlacement(matrix, logoLayout());
-      if (!safe) { setMessage("No safe position at this size. Reduce the logo size or shorten the slug.", true); return; }
+      const safe = findSafePlacement(matrix, layout);
+      if (!safe) { setMessage("No clear custom position at this size. Center the logo or reduce the size.", true); return; }
       logoX.value = String(safe.x);
       logoY.value = String(safe.y);
       queue();
@@ -313,7 +408,9 @@
     const result = current;
     const size = Number($("kqr-size").value);
     if (![512,1024,2048].includes(size)) return;
-    const scale = Math.floor(size / result.width), dim = scale * result.width;
+    const availableScale = Math.floor(size / result.width);
+    const scale = availableScale >= 2 ? availableScale - availableScale % 2 : availableScale;
+    const dim = scale * result.width;
     if (scale < 1) { setMessage("Increase PNG resolution.", true); return; }
     const sizedSvg = result.svg.replace('width="1024" height="1024"', `width="${dim}" height="${dim}"`);
     const object = URL.createObjectURL(new Blob([sizedSvg], {type: "image/svg+xml"}));

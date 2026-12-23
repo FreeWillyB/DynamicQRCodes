@@ -57,15 +57,15 @@ try {
     $response = kqr_smoke_request('POST', '/links', [
         'slug' => $slug, 'title' => 'Temporary smoke test', 'destination' => 'https://example.com/',
         'foreground' => '#12334b', 'background' => '#ffffff', 'style' => 'rounded', 'logo_id' => 0,
-        'logo_size' => 14, 'logo_x' => -10, 'logo_y' => 6,
-        'expired_destination' => 'https://example.org/expired/',
+        'logo_size' => 14, 'logo_x' => -10, 'logo_y' => 6, 'logo_mode' => 'compact',
+        'fallback_destination' => 'https://example.org/expired/',
     ]);
     $created = $response->get_data();
     $id = isset($created['id']) ? (int)$created['id'] : 0;
     kqr_smoke_assert($response->get_status() === 201 && $id > 0, 'Create link via REST');
     $short_url = $created['short_url'];
-    kqr_smoke_assert($created['logo_size'] === 14 && $created['logo_x'] === -10 && $created['logo_y'] === 6, 'Logo layout persists');
-    kqr_smoke_assert($created['expired_destination'] === 'https://example.org/expired/', 'Individual expired landing page persists');
+    kqr_smoke_assert($created['logo_size'] === 14 && $created['logo_x'] === -10 && $created['logo_y'] === 6 && $created['logo_mode'] === 'compact', 'Logo layout persists');
+    kqr_smoke_assert($created['expired_destination'] === 'https://example.org/expired/', 'Individual fallback landing page persists');
     $resolve = new ReflectionMethod('Dynamic_QR_Codes', 'expired_target');
     $resolve->setAccessible(true);
     $local = ['expired_destination'=>'https://example.org/expired/'];
@@ -75,11 +75,26 @@ try {
     $default['override'] = 1;
     kqr_smoke_assert($resolve->invoke(null, $local, $default) === $default['destination'], 'Global override takes precedence over individual URL');
     kqr_smoke_assert($resolve->invoke(null, [], ['destination'=>'','override'=>0]) === false, 'No expired destination falls back to 410');
+    kqr_smoke_assert($created['fallback_destination'] === $created['expired_destination'], 'REST fallback alias resolves to original field');
+    $route = new ReflectionMethod('Dynamic_QR_Codes', 'route_target');
+    $route->setAccessible(true);
+    $sample = ['enabled'=>1,'expires_on'=>'','destination'=>'https://example.org/current/','status_code'=>307,'expired_destination'=>$local['expired_destination']];
+    $global = ['destination'=>'https://example.com/unavailable/','override'=>0];
+    kqr_smoke_assert($route->invoke(null,$sample,$global) === ['destination'=>$sample['destination'],'code'=>307,'fallback'=>false], 'Active link retains its normal destination and status');
+    foreach ([['enabled'=>0], ['expires_on'=>'2000-01-01'], ['enabled'=>0,'expires_on'=>'2000-01-01']] as $changes) {
+        $row = array_merge($sample,$changes);
+        kqr_smoke_assert($route->invoke(null,$row,$global) === ['destination'=>$local['expired_destination'],'code'=>302,'fallback'=>true], 'Inactive/expired route uses individual fallback');
+        kqr_smoke_assert($route->invoke(null,array_merge($row,['expired_destination'=>'']),$global)['destination'] === $global['destination'], 'Inactive/expired route uses global default');
+        kqr_smoke_assert($route->invoke(null,$row,array_merge($global,['override'=>1]))['destination'] === $global['destination'], 'Inactive/expired route uses global override');
+        kqr_smoke_assert($route->invoke(null,array_merge($row,['expired_destination'=>'']),['destination'=>'','override'=>0])['code'] === 410, 'No fallback yields 410');
+    }
     $response = kqr_smoke_request('POST', '/links', ['slug'=>$slug,'title'=>'Duplicate','destination'=>'https://example.com/']);
     kqr_smoke_assert($response->get_status() === 409, 'Duplicate slug is rejected');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['destination'=>'https://example.org/test']);
     kqr_smoke_assert($response->get_status() === 200 && $response->get_data()['short_url'] === $short_url, 'Change destination while preserving short URL');
     kqr_smoke_assert($response->get_data()['logo_size'] === 14 && $response->get_data()['expired_destination'] === $local['expired_destination'], 'Unrelated edits preserve the logo and expired destination');
+    $response = kqr_smoke_request('PATCH', '/links/' . $id, ['logo_mode'=>'nonstandard']);
+    kqr_smoke_assert($response->get_status() === 400, 'Invalid logo format is rejected');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['logo_size'=>23]);
     kqr_smoke_assert($response->get_status() === 400, 'Oversized logo is rejected');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['logo_x'=>-26]);

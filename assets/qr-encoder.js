@@ -1270,10 +1270,29 @@ function require(name) {
  return cache[name].exports;
 }
 var QR = require("./index"), level = require("./QRErrorCorrectLevel");
-root.KQRMatrix = function(value) {
+// Build just the functional-module mask for a QR version, without encoding data.
+ // This is used by the centered-logo designer to find a standard version with
+ // a clear square at the center before generating a larger symbol.
+root.KQRStructure = function(version) {
+ if (!Number.isInteger(version) || version < 1 || version > 40) throw new Error("Invalid QR version.");
+ var qr = new QR(version, level.H);
+ qr.moduleCount = version * 4 + 17;
+ var n = qr.moduleCount;
+ qr.modules = Array.from({length:n}, () => Array(n).fill(null));
+ qr.setupPositionProbePattern(0, 0);
+ qr.setupPositionProbePattern(n - 7, 0);
+ qr.setupPositionProbePattern(0, n - 7);
+ qr.setupPositionAdjustPattern();
+ qr.setupTimingPattern();
+ qr.setupTypeInfo(true, 0);
+ if (version >= 7) qr.setupTypeNumber(true);
+ return {fixed: qr.modules.map(row => row.map(cell => cell !== null)), size:n, version:version};
+};
+root.KQRMatrix = function(value, version = -1) {
+ if (!Number.isInteger(version) || (version !== -1 && (version < 1 || version > 40))) throw new Error("Invalid QR version.");
  var bytes = new TextEncoder().encode(value);
  var binary = Array.from(bytes, b => String.fromCharCode(b)).join("");
- var qr = new QR(-1, level.H);
+ var qr = new QR(version, level.H);
  var original = qr.mapData;
  var fixed;
  qr.mapData = function(data, mask) {
@@ -1282,6 +1301,6 @@ root.KQRMatrix = function(value) {
  };
  qr.addData(binary);
  qr.make();
- return {modules: qr.modules, fixed: fixed, size: qr.getModuleCount()};
+ return {modules: qr.modules, fixed: fixed, size: qr.getModuleCount(), version: qr.typeNumber};
 };
 })(typeof window !== "undefined" ? window : globalThis);
