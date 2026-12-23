@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Dynamic QR Codes
  * Description: Dynamic branded QR codes, editable short links, and privacy-conscious redirect analytics.
- * Version: 1.2.0
+ * Version: 1.2.2
  * Author: Will Blanton
  * License: GPL-2.0-or-later
  * Requires at least: 6.2
@@ -13,7 +13,7 @@
 defined('ABSPATH') || exit;
 
 final class Dynamic_QR_Codes {
-    const VERSION = '1.2.0';
+    const VERSION = '1.2.2';
     const CAP = 'manage_options';
     const PAGE = 'dynamic-qr-codes';
     const RULE = '^go/([a-z0-9][a-z0-9-]{0,79})/?$';

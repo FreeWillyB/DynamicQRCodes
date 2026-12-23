@@ -1,4 +1,4 @@
-# Dynamic QR Codes — 1.2.0
+# Dynamic QR Codes — 1.2.2
 
 A self-hosted WordPress plugin for dynamic branded QR codes and redirects. It is designed for standard WordPress/shared hosting: no Composer, Node.js, external QR services, cron, API subscription or additional PHP QR/GD extension is required by the plugin. The browser renders and exports QR codes.
 
