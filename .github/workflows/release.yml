@@ -60,13 +60,45 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "ZIP_PATH=dist/dynamic-qr-codes-$version.zip" >> "$GITHUB_ENV"
 
-      - name: Run validation tests
+      - name: Set up PHP and WP-CLI
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mysqli
+          tools: wp-cli
+          coverage: none
+
+      - name: Check release files and run designer tests
         shell: bash
         run: |
           set -euo pipefail
+          for file in dynamic-qr-codes.php readme.txt README.md LICENSE THIRD-PARTY-NOTICES.txt assets/{admin.css,designer.js,qr-encoder.js}; do
+            if [[ ! -s "$PLUGIN_DIR/$file" ]]; then
+              echo "::error::Missing or empty release file: $file"
+              exit 1
+            fi
+          done
           php -l "$PLUGIN_DIR/dynamic-qr-codes.php"
           php -l "$PLUGIN_DIR/tests/wp-smoke.php"
           node --test "$PLUGIN_DIR/tests/designer.test.cjs"
+
+      - name: Test plugin activation and REST API in WordPress
+        shell: bash
+        run: |
+          set -euo pipefail
+          plugin="$(realpath "$PLUGIN_DIR")"
+          site="$(mktemp -d)"
+          sudo systemctl start mysql
+          cd "$site"
+          wp core download
+          wp config create --dbname=dynamic_qr_test --dbuser=root --dbpass=root
+          wp db create
+          wp core install --url=https://qr.example.test --title="QR tests" \
+            --admin_user=qradmin --admin_email=admin@example.test --skip-email \
+            --admin_password="$(openssl rand -hex 24)"
+          ln -s "$plugin" wp-content/plugins/dynamic-qr-codes
+          wp plugin activate dynamic-qr-codes
+          wp --user=qradmin eval-file "$plugin/tests/wp-smoke.php"
 
       - name: Package installable WordPress ZIP
         shell: bash

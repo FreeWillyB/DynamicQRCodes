@@ -51,6 +51,13 @@ try {
     kqr_smoke_assert($response->get_status() === 400, 'Direct short-link loop is rejected');
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['foreground'=>'#eeeeee']);
     kqr_smoke_assert($response->get_status() === 400, 'Low contrast is rejected');
+    $response = kqr_smoke_request('GET', '/links/' . $id);
+    $saved = $response->get_data();
+    kqr_smoke_assert(
+        $response->get_status() === 200 && $saved['destination'] === 'https://example.org/test'
+        && $saved['short_url'] === $short_url && $saved['foreground'] === '#12334b',
+        'Valid edits persist and rejected edits leave the link unchanged'
+    );
     $response = kqr_smoke_request('PATCH', '/links/' . $id, ['enabled'=>0]);
     kqr_smoke_assert($response->get_status() === 200 && $response->get_data()['state'] === 'Paused', 'Pause link');
     $response = kqr_smoke_request('GET', '/links/' . $id . '/stats');
@@ -67,4 +74,8 @@ try {
     }
 }
 if ($error) { WP_CLI::error($error); }
+$response = kqr_smoke_request('GET', '/links/' . $id);
+if ($response->get_status() !== 404) {
+    WP_CLI::error('Expected a deleted link to return 404.');
+}
 WP_CLI::success('REST smoke test passed; temporary link removed.');
