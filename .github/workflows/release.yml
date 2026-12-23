@@ -16,9 +16,14 @@ jobs:
 
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
 
       - name: Validate plugin version
         shell: bash
@@ -84,13 +89,22 @@ jobs:
           unzip -tq "$zip_file"
           unzip -l "$zip_file"
 
+      - name: Generate and verify SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(dirname "$ZIP_PATH")"
+          archive="$(basename "$ZIP_PATH")"
+          sha256sum "$archive" > "$archive.sha256"
+          sha256sum --check "$archive.sha256"
+
       - name: Create GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" "$ZIP_PATH" \
+          gh release create "$GITHUB_REF_NAME" "$ZIP_PATH" "$ZIP_PATH.sha256" \
             --verify-tag \
             --title "Dynamic QR Codes $GITHUB_REF_NAME" \
             --generate-notes
